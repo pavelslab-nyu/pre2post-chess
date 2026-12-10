@@ -1041,6 +1041,57 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         max_model_tokens: int = int(
             self.config.rollout.get("response_length", 1024)
         )
+        # C3/C5 (CoT format test): a <call_env> INSIDE <T> is answered by a live responder (not the scripted
+        # Lichess queue) and counted separately from the answer-part calls. Off unless think_responder is set.
+        _mt_cfg = self.config.rollout.multi_turn
+        think_responder_kind = _mt_cfg.get("think_responder", None)
+        max_think_calls: int = int(_mt_cfg.get("max_think_calls", 256))
+        # What to do when the responder has no reply inside <T> (illegal student move, game over, unparsable):
+        #   "end" (default, the 11-28 behaviour): the rollout ends -> no </T>, no answer, score 0
+        #   "sep": dead line -> env appends <sep> and the student starts a new line; after max_dead_lines
+        #          dead lines the env appends </T> instead, so the student still writes an answer (doc 8.1, option a)
+        think_no_reply: str = str(_mt_cfg.get("think_no_reply", "end"))
+        max_dead_lines: int = int(_mt_cfg.get("max_dead_lines", 3))
+        if think_no_reply not in ("end", "sep"):
+            raise ValueError(f"unknown think_no_reply {think_no_reply!r}")
+        think_responder = None
+        if think_responder_kind == "self":
+            # the model writes the opponent move itself after <call_env> inside <T> (no env reply; the call
+            # only resumes generation). Supplementary eval for masked-opponent models: student-itself opponent.
+            think_responder = "self"
+        elif think_responder_kind == "model":
+            # frozen HF chess LM opponent (Self runs: pretrained 50M; C6: the 680M), same code as the data opponent
+            if getattr(self, "_think_responder", None) is None:
+                from verl.workers.chess_responder import ModelResponder
+                self._think_responder = ModelResponder(
+                    _mt_cfg.get("think_model_path"), _mt_cfg.get("think_config_path"),
+                    device=f"cuda:{torch.cuda.current_device()}",
+                    temperature=float(_mt_cfg.get("think_temperature", 1.0)),
+                    batch_size=int(_mt_cfg.get("think_batch_size", 128)),
+                    precision=str(_mt_cfg.get("think_precision", "fp32")),
+                )
+            think_responder = self._think_responder
+        elif think_responder_kind:
+            if think_responder_kind not in ("stockfish", "lichess"):
+                raise ValueError(f"unknown think_responder {think_responder_kind!r}")
+            if getattr(self, "_think_responder", None) is None:
+                from verl.workers.chess_responder import StockfishResponder
+                self._think_responder = StockfishResponder(
+                    _mt_cfg.get("stockfish_path", "stockfish"),
+                    temperature=float(_mt_cfg.get("think_temperature", 100.0)),
+                    depth=int(_mt_cfg.get("think_depth", 10)),
+                    top_k=int(_mt_cfg.get("think_top_k", 6)),
+                    workers=int(_mt_cfg.get("think_workers", 16)),
+                )
+                if think_responder_kind == "lichess":  # Lichess reply on the solution, else this Stockfish
+                    from verl.workers.chess_responder import LichessResponder
+                    self._think_responder = LichessResponder(self._think_responder)
+            think_responder = self._think_responder
+        from verl.workers.chess_responder import current_line as _current_line
+        n_think_calls_total = 0
+        n_think_no_reply = 0
+        n_dead_sep = 0      # dead lines closed with <sep>
+        n_dead_close = 0    # reasoning force-closed with </T> after max_dead_lines dead lines
         # round_max_tokens: int = int(
         #     self.config.rollout.multi_turn.get("round_max_tokens", 128)
         # )
@@ -1088,6 +1139,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 _SampleState(ids, env_replies=raw_env_replies[i] if raw_env_replies is not None else None)
                 for i, ids in enumerate(prompt_ids_list)
             ]
+            raw_env_fen = prompts.non_tensor_batch.get("env_fen", None)
+            raw_env_sol = prompts.non_tensor_batch.get("env_solution", None)
+            for i, s in enumerate(states):
+                s.fen = str(raw_env_fen[i]) if raw_env_fen is not None else ""
+                s.solution = str(raw_env_sol[i]).split()[1:] if raw_env_sol is not None else []  # drop the setup move
+                if think_responder_kind == "model":  # the game so far, for the model responder's board
+                    s.prompt_text = self.tokenizer.decode(s.ctx, skip_special_tokens=False)
+                s.n_think_calls = 0
+                s.n_dead_lines = 0
+            if think_responder_kind == "lichess" and raw_env_sol is None:
+                raise ValueError("think_responder=lichess needs env_solution (extra_info.Moves) in the batch")
+            if think_responder_kind in ("stockfish", "lichess") and raw_env_fen is None:
+                raise ValueError("think_responder needs env_fen (extra_info.FEN) in the batch")
 
             # Sort by number of env replies descending so samples with similar
             # trajectory lengths are batched together.  Samples that need more
@@ -1145,6 +1209,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     out_logprobs = out.batch["rollout_log_probs"] if collect_logprobs else None
 
                     # Process each active sample's output
+                    think_pending = []  # (state, line words) for <call_env> inside <T>
                     for j, i in enumerate(active_idx):
                         state = states[i]
                         raw_row = out.batch["responses"][j]
@@ -1182,6 +1247,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                             # Keep everything up to and including <call_env>
                             cut = tokens.index(call_env_id) + 1
                             state.append_model(tokens[:cut], _head(logprobs, cut))
+                            _line = None
+                            if think_responder is not None:
+                                _line = _current_line(
+                                    self.tokenizer.decode(state.response_tokens, skip_special_tokens=False))
+                            if _line is not None:
+                                # <call_env> inside <T>: live responder on the current reasoning line,
+                                # answered in one batch after this round (CPU pool, see below)
+                                state.n_think_calls += 1
+                                n_think_calls_total += 1
+                                if think_responder == "self":
+                                    if state.n_think_calls >= max_think_calls:
+                                        state.finished = True
+                                    continue  # next round: the model writes the opponent move itself
+                                think_pending.append((state, _line))
+                                continue
                             state.n_env_calls += 1
 
                             # Get environment observation
@@ -1219,7 +1299,42 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                                 # print(f"[DEBUG multi-turn] no <call_env> and no EOS for sample {i} (length/other stop), finishing")
                             state.finished = True
 
+                    if think_pending:
+                        replies = think_responder.reply_batch(
+                            [(s.fen, ln, s.solution) if think_responder_kind == "lichess" else
+                             (s.prompt_text if think_responder_kind == "model" else s.fen, ln)
+                             for s, ln in think_pending])
+                        for (state, _), obs_text in zip(think_pending, replies):
+                            if obs_text is None:
+                                n_think_no_reply += 1
+                                if think_no_reply == "end":
+                                    state.finished = True
+                                    continue
+                                state.n_dead_lines += 1
+                                if state.n_dead_lines >= max_dead_lines:
+                                    obs_text = "</T>"
+                                    n_dead_close += 1
+                                else:
+                                    obs_text = "<sep>"
+                                    n_dead_sep += 1
+                                if obs_text not in _tok_cache:  # one special token: exact vocab id, not the text path
+                                    _sid = self.tokenizer.convert_tokens_to_ids(obs_text)
+                                    assert _sid is not None and _sid != self.tokenizer.unk_token_id, obs_text
+                                    _tok_cache[obs_text] = [_sid]
+                            if obs_text not in _tok_cache:
+                                _tok_cache[obs_text] = self.tokenizer(obs_text, add_special_tokens=False).input_ids
+                            state.append_env(_tok_cache[obs_text])
+                            if state.n_think_calls >= max_think_calls:
+                                state.finished = True
+
             log_gpu_memory_usage("After rollout generation", logger=logger)
+            if think_responder is not None:
+                print(f"[multi-turn] think responder: {n_think_calls_total} calls, {n_think_no_reply} without reply")
+                if think_responder_kind == "lichess":
+                    print(f"[multi-turn] lichess responder: {think_responder.n_lichess} Lichess replies, "
+                          f"{think_responder.n_stockfish} sent to Stockfish (off the solution or illegal)")
+                print(f"[multi-turn] think no-reply policy={think_no_reply}: {n_dead_sep} dead lines closed with <sep>, "
+                      f"{n_dead_close} reasoning traces force-closed with </T> (max_dead_lines={max_dead_lines})")
             if n_dropped_generated:
                 print(f"[warning multi-turn] ended {n_dropped_generated} turns at a generated pad-id token")
             n_ctx_limited = sum(1 for s in states if not s.finished and len(s.ctx) >= max_ctx_len)

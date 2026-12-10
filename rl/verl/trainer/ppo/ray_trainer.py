@@ -990,6 +990,10 @@ class RayPPOTrainer:
                 non_tensor_batch_keys_to_pop.append("agent_name")
             if "env_replies" in test_batch.non_tensor_batch:
                 non_tensor_batch_keys_to_pop.append("env_replies")
+            if "env_fen" in test_batch.non_tensor_batch:
+                non_tensor_batch_keys_to_pop.append("env_fen")
+            if "env_solution" in test_batch.non_tensor_batch:
+                non_tensor_batch_keys_to_pop.append("env_solution")
             test_gen_batch = test_batch.pop(
                 batch_keys=batch_keys_to_pop,
                 non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
@@ -1471,6 +1475,10 @@ class RayPPOTrainer:
                     non_tensor_batch_keys_to_pop.append("agent_name")
                 if "env_replies" in batch.non_tensor_batch:
                     non_tensor_batch_keys_to_pop.append("env_replies")
+                if "env_fen" in batch.non_tensor_batch:
+                    non_tensor_batch_keys_to_pop.append("env_fen")
+                if "env_solution" in batch.non_tensor_batch:
+                    non_tensor_batch_keys_to_pop.append("env_solution")
                 gen_batch = batch.pop(
                     batch_keys=batch_keys_to_pop,
                     non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
