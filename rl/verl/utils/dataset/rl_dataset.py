@@ -473,6 +473,9 @@ class RLHFDataset(Dataset):
         row_dict["tools_kwargs"] = tools_kwargs
         row_dict["interaction_kwargs"] = interaction_kwargs
         row_dict["env_replies"] = env_replies
+        row_dict["env_fen"] = row_dict.get("extra_info", {}).get("FEN", "") or ""
+        # Lichess solution moves, used by the "lichess" responder that answers <call_env> inside the reasoning
+        row_dict["env_solution"] = row_dict.get("extra_info", {}).get("Moves", "") or ""
         import ast
         if isinstance(env_replies, str) and env_replies.strip():
             env_replies = ast.literal_eval(env_replies)

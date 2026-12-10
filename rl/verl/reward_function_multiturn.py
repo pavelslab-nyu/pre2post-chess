@@ -178,6 +178,13 @@ def _extract_all_my_moves(text: str) -> list:
     Returns:
         List of extracted moves (None for any turn where extraction failed).
     """
+    # When the reasoning <T> ... </T> contains its own <call_env>, the moves before </T> are reasoning,
+    # not answers. REWARD_ANSWER_AFTER_THINK=1 scores only the part after </T>
+    # (no </T> -> no answer moves -> score 0). Unset: unchanged behaviour.
+    if os.environ.get("REWARD_ANSWER_AFTER_THINK", "0") == "1":
+        if '</T>' not in text:
+            return []
+        text = text[text.find('</T>') + len('</T>'):]
     segments = text.split('<call_env>')
     my_moves = []
 

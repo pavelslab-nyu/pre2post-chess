@@ -50,6 +50,7 @@ for _p in (shared_root, parent_dir):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from cot_generation.mixed_rollouts import generate_trajectories_multi_position_mixed
 from cot_generation.policy import (
     random_sampling_policy,
     stockfish_sampling_policy,
@@ -170,6 +171,38 @@ def _forced_move_value_cp(
     if cache is not None:
         cache[key] = result
     return result
+
+
+class _PersistentEvalCache(dict):
+    """Stockfish values used to split the rollout budget across candidate moves (compute_uncertainty_weights):
+    (fen, move, depth) -> cp. Kept on disk so runs on the same puzzles reuse them.
+
+    Loads every *.jsonl in `dir_`; new entries are appended to dir_/<pid>.jsonl (one file per process)."""
+
+    def __init__(self, dir_: str):
+        super().__init__()
+        import glob, json, os
+        os.makedirs(dir_, exist_ok=True)
+        for f in glob.glob(os.path.join(dir_, "*.jsonl")):
+            with open(f) as fh:
+                for line in fh:
+                    try:
+                        fen, mv, d, v = json.loads(line)
+                    except ValueError:
+                        continue  # partial last line of a killed run
+                    dict.__setitem__(self, (fen, mv, d), v)
+        self.n_loaded = len(self)
+        self._dir, self._fh = dir_, None
+
+    def __setitem__(self, key, value):
+        import json, os
+        dict.__setitem__(self, key, value)
+        if self._fh is None:  # opened on first write, named after the writing process
+            self._fh = open(os.path.join(self._dir, f"{os.getpid()}.jsonl"), "a", buffering=1)
+        self._fh.write(json.dumps([key[0], key[1], key[2], value]) + "\n")
+
+
+_SF_EVAL_CACHE: Optional[_PersistentEvalCache] = None
 
 
 def _std_of(xs: List[float]) -> float:
@@ -855,7 +888,8 @@ def create_sampling_policy(args, device):
 
     if args.sampling_policy == "hf_model":
         model, tokenizer = load_hf_model_and_tokenizer(
-            args.model_path, str(device), config_path=args.config_path
+            args.model_path, str(device), config_path=args.config_path,
+            torch_dtype=torch.bfloat16 if getattr(args, "model_precision", "fp32") == "bf16" else None,
         )
         return ModelSamplingPolicy(
             model, tokenizer, device, temperature=args.temperature
@@ -1068,7 +1102,12 @@ def prepare_position_slots(
                 except ValueError:
                     pass
 
-        if args.candidate_selection == "policy":
+        _fixed = row_dict.get("fixed_candidates")
+        if isinstance(_fixed, str) and _fixed.strip():
+            # Reuse the candidates of an earlier dataset (same puzzles + candidates across runs).
+            candidate_moves = [chess.Move.from_uci(u) for u in _fixed.split()]
+            candidate_moves = [mv for mv in candidate_moves if mv in legal_moves]
+        elif args.candidate_selection == "policy":
             candidate_moves = sample_candidates_with_policy(
                 board=board,
                 sampling_policy=sampling_policy,
@@ -1122,7 +1161,7 @@ def prepare_position_slots(
                 random.shuffle(candidate_moves)
 
         # Compute uncertainty-based budget allocation across candidates
-        _prep_eval_cache: dict = {}
+        _prep_eval_cache: dict = _SF_EVAL_CACHE if _SF_EVAL_CACHE is not None else {}
         _unc_weights = compute_uncertainty_weights(
             stockfish_engine, board, candidate_moves,
             getattr(args, "stockfish_depth_work", 10),
@@ -1347,7 +1386,9 @@ def finalize_position_puzzle(
         )
 
         # ── Step 5: Annotate with Stockfish ───────────────────────────────── #
-        if sf_annotation_pool is not None:
+        if getattr(args, "skip_annotation", False):
+            pass  # --skip_annotation: the SFT field trajectory_sep.cot_format_no_labels has no labels/values
+        elif sf_annotation_pool is not None:
             annotate_tree_with_labels_parallel(
                 node=tree_root,
                 pool=sf_annotation_pool,
@@ -2209,7 +2250,9 @@ def process_one_position_puzzle(
         )
 
         # ── Step 5: Annotate tree with Stockfish labels ─────────────────────── #
-        if sf_annotation_pool is not None:
+        if getattr(args, "skip_annotation", False):
+            pass  # --skip_annotation: the SFT field trajectory_sep.cot_format_no_labels has no labels/values
+        elif sf_annotation_pool is not None:
             annotate_tree_with_labels_parallel(
                 node=tree_root,
                 pool=sf_annotation_pool,
@@ -2555,6 +2598,8 @@ def main():
     )
     parser.add_argument("--num_samples", type=int, default=None)
     parser.add_argument("--num_skip_samples", type=int, default=None)
+    parser.add_argument("--budget_only", action="store_true",
+                        help="Only fill --sf_eval_cache_dir with the budget-step Stockfish values (no model, no output)")
     parser.add_argument("--data_name", default="puzzle")
 
     # ── Sampling policy ───────────────────────────────────────────────────────── #
@@ -2736,6 +2781,33 @@ def main():
         help="Token budget per move used to compute max_new_tokens for batched "
              "trajectory generation (max_new_tokens = max_depth * tokens_per_move)."
     )
+    # ── Mixed rollouts (separate player / opponent policies) and speed options ─ #
+    parser.add_argument(
+        "--opponent_policy", choices=["same", "stockfish", "hf_model"], default="same",
+        help="Who plays the opponent side inside rollouts. 'same' = the sampling policy plays both sides "
+             "(default, unchanged behaviour). Otherwise the sampling model plays the player side move by move "
+             "and this policy answers (cot_generation/mixed_rollouts.py). Needs an hf_model sampling policy "
+             "and position_batch_size > 1."
+    )
+    parser.add_argument("--skip_annotation", action="store_true",
+                        help="skip the per-node Stockfish labels/values (0.1 s per tree node). They only feed labels, "
+                             "values and target selection, not cot_format_no_labels; leaf labels/values come out as 0.")
+    parser.add_argument("--sf_eval_cache_dir", default=None,
+                        help="persistent cache dir for the budget-step Stockfish values (reused across datasets "
+                             "built on the same puzzles + candidates)")
+    parser.add_argument("--model_precision", choices=["fp32", "tf32", "bf16"], default="fp32",
+                        help="HF model numerics: fp32 (default, unchanged), tf32 (fp32 weights, TF32 matmuls), bf16")
+    parser.add_argument("--opponent_model_path", default=None, help="HF model dir for --opponent_policy hf_model")
+    parser.add_argument("--opponent_config_path", default=None,
+                        help="tokenizer config for the opponent model (default: --config_path)")
+    parser.add_argument("--opponent_temperature", type=float, default=None,
+                        help="opponent sampling temperature. Stockfish: in CENTIPAWNS (1.0 is ~argmax; default 100); "
+                             "hf_model: logits temperature (default 1.0)")
+    parser.add_argument("--opponent_stockfish_depth", type=int, default=None,
+                        help="Stockfish opponent search depth (default: --stockfish_depth_work)")
+    parser.add_argument("--opponent_stockfish_top_k", type=int, default=None,
+                        help="Stockfish opponent multipv width (default: --stockfish_top_k)")
+    parser.add_argument("--opponent_workers", type=int, default=8, help="Stockfish opponent processes")
     parser.add_argument(
         "--debug", action="store_true", default=False,
         help="Enable DEBUG-level logging (shows EXPAND node decisions, entropy, "
@@ -2798,6 +2870,31 @@ def main():
 
     rng = np.random.default_rng(args.seed)
     device = torch.device(args.device)
+    if args.model_precision == "tf32":  # fp32 weights, TF32 matmuls (faster generation)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    print(f"  model_precision     : {args.model_precision}")
+    print(f"  skip_annotation     : {args.skip_annotation}")
+    global _SF_EVAL_CACHE
+    if args.sf_eval_cache_dir:
+        _SF_EVAL_CACHE = _PersistentEvalCache(args.sf_eval_cache_dir)
+        print(f"  sf_eval_cache       : {args.sf_eval_cache_dir} ({_SF_EVAL_CACHE.n_loaded} entries loaded)")
+    if getattr(args, "budget_only", False):
+        # Only fill --sf_eval_cache_dir: evaluate each candidate with Stockfish at --stockfish_depth_work and
+        # --stockfish_depth_ref (the values that split the rollout budget), without loading a model.
+        # Same code path as generation (prepare_position_slots), so a later generation run finds the same cache keys.
+        if _SF_EVAL_CACHE is None or args.candidate_selection != "policy" or "fixed_candidates" not in df.columns:
+            raise ValueError("--budget_only needs --sf_eval_cache_dir and a CSV with fixed_candidates")
+        _eng = chess.engine.SimpleEngine.popen_uci(args.stockfish_path)
+        _n = 0
+        for idx, row in tqdm(list(df.iterrows()), desc="budget"):
+            if prepare_position_slots(idx=idx, row_dict=row.to_dict(), args=args, sampling_policy=None,
+                                      stockfish_engine=_eng, has_ground_truth=has_ground_truth,
+                                      moves_col=moves_col, rng=rng) is not None:
+                _n += 1
+        _eng.quit()
+        print(f"[budget_only] {_n}/{len(df)} positions, cache now {len(_SF_EVAL_CACHE)} entries")
+        return
     sampling_policy = create_sampling_policy(args, device)
     stockfish_engine = chess.engine.SimpleEngine.popen_uci(args.stockfish_path)
 
@@ -2816,6 +2913,30 @@ def main():
     use_position_batching = (
         isinstance(sampling_policy, ModelSamplingPolicy) and position_batch_size > 1
     )
+    opponent = None
+    if args.opponent_policy != "same":
+        if not use_position_batching:
+            raise ValueError("--opponent_policy needs --sampling_policy hf_model and --position_batch_size > 1")
+        from cot_generation.mixed_rollouts import StockfishOpponent, ModelOpponent
+        if args.opponent_policy == "stockfish":
+            opponent = StockfishOpponent(
+                args.stockfish_path,
+                temperature=args.opponent_temperature if args.opponent_temperature is not None else 100.0,
+                depth=args.opponent_stockfish_depth or getattr(args, "stockfish_depth_work", 10),
+                top_k=args.opponent_stockfish_top_k or getattr(args, "stockfish_top_k", 6),
+                time_limit=args.stockfish_time, workers=args.opponent_workers, seed=args.seed,
+            )
+        else:
+            _om, _ot = load_hf_model_and_tokenizer(
+                args.opponent_model_path, str(device),
+                config_path=args.opponent_config_path or args.config_path,
+                torch_dtype=torch.bfloat16 if args.model_precision == "bf16" else None)
+            opponent = ModelOpponent(
+                ModelSamplingPolicy(_om, _ot, device, temperature=(
+                    args.opponent_temperature if args.opponent_temperature is not None else 1.0)),
+                batch_size=traj_batch_size, tokens_per_move=tokens_per_move, name=args.opponent_model_path)
+        args.opponent_resolved = opponent.describe()
+        print(f"  opponent            : {args.opponent_resolved}")
 
     results: List[dict] = []
     cot_format_outputs: List[dict] = []
@@ -2848,12 +2969,21 @@ def main():
                     continue
 
                 # Phase 2: single batched model call across all positions
-                gen_per_cand_list = generate_trajectories_multi_position_batched(
-                    position_specs=valid_specs,
-                    sampling_policy=sampling_policy,
-                    batch_size=traj_batch_size,
-                    tokens_per_move=tokens_per_move,
-                )
+                if opponent is not None:
+                    gen_per_cand_list = generate_trajectories_multi_position_mixed(
+                        position_specs=valid_specs,
+                        player_policy=sampling_policy,
+                        opponent=opponent,
+                        batch_size=traj_batch_size,
+                        tokens_per_move=tokens_per_move,
+                    )
+                else:
+                    gen_per_cand_list = generate_trajectories_multi_position_batched(
+                        position_specs=valid_specs,
+                        sampling_policy=sampling_policy,
+                        batch_size=traj_batch_size,
+                        tokens_per_move=tokens_per_move,
+                    )
 
                 # Phase 3: finalize each position
                 for spec, gen_per_cand in zip(valid_specs, gen_per_cand_list):
@@ -2892,6 +3022,8 @@ def main():
             sf_annotation_pool.terminate()
             sf_annotation_pool.join()
         stockfish_engine.quit()
+        if opponent is not None:
+            opponent.close()
         # Close the sampling-policy engine if it is a stockfish closure
         # (it opens its own subprocess that must be explicitly terminated).
         _policy_engine = getattr(sampling_policy, "_engine", None)
@@ -2922,6 +3054,7 @@ def main():
         f"_wt{args.win_threshold}"
         f"_pm{args.max_puzzle_moves}"
         + ("_inj" if args.inject_answer else "")
+        + (f"_opp{args.opponent_policy}" if args.opponent_policy != "same" else "")
     )
     if args.num_samples is not None and args.num_skip_samples is not None:
         shard = f"data{args.data_name}_shard{args.num_skip_samples}-{args.num_skip_samples + args.num_samples}.json"
