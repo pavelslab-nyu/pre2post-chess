@@ -174,7 +174,8 @@ def _forced_move_value_cp(
 
 
 class _PersistentEvalCache(dict):
-    """Budget-step Stockfish values (fen, move, depth) -> cp, shared across runs on the same puzzles.
+    """Stockfish values used to split the rollout budget across candidate moves (compute_uncertainty_weights):
+    (fen, move, depth) -> cp. Kept on disk so runs on the same puzzles reuse them.
 
     Loads every *.jsonl in `dir_`; new entries are appended to dir_/<pid>.jsonl (one file per process)."""
 
@@ -1386,7 +1387,7 @@ def finalize_position_puzzle(
 
         # ── Step 5: Annotate with Stockfish ───────────────────────────────── #
         if getattr(args, "skip_annotation", False):
-            pass  # CoT format test: labels/values are not in cot_format_no_labels (see --skip_annotation)
+            pass  # --skip_annotation: the SFT field trajectory_sep.cot_format_no_labels has no labels/values
         elif sf_annotation_pool is not None:
             annotate_tree_with_labels_parallel(
                 node=tree_root,
@@ -2250,7 +2251,7 @@ def process_one_position_puzzle(
 
         # ── Step 5: Annotate tree with Stockfish labels ─────────────────────── #
         if getattr(args, "skip_annotation", False):
-            pass  # CoT format test: labels/values are not in cot_format_no_labels (see --skip_annotation)
+            pass  # --skip_annotation: the SFT field trajectory_sep.cot_format_no_labels has no labels/values
         elif sf_annotation_pool is not None:
             annotate_tree_with_labels_parallel(
                 node=tree_root,
@@ -2780,7 +2781,7 @@ def main():
         help="Token budget per move used to compute max_new_tokens for batched "
              "trajectory generation (max_new_tokens = max_depth * tokens_per_move)."
     )
-    # ── Mixed rollouts (CoT format test, C1) ─────────────────────────────────── #
+    # ── Mixed rollouts (separate player / opponent policies) and speed options ─ #
     parser.add_argument(
         "--opponent_policy", choices=["same", "stockfish", "hf_model"], default="same",
         help="Who plays the opponent side inside rollouts. 'same' = the sampling policy plays both sides "
@@ -2869,7 +2870,7 @@ def main():
 
     rng = np.random.default_rng(args.seed)
     device = torch.device(args.device)
-    if args.model_precision == "tf32":  # fp32 weights, TF32 matmuls (CoT format test: generation speed)
+    if args.model_precision == "tf32":  # fp32 weights, TF32 matmuls (faster generation)
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     print(f"  model_precision     : {args.model_precision}")
@@ -2879,8 +2880,9 @@ def main():
         _SF_EVAL_CACHE = _PersistentEvalCache(args.sf_eval_cache_dir)
         print(f"  sf_eval_cache       : {args.sf_eval_cache_dir} ({_SF_EVAL_CACHE.n_loaded} entries loaded)")
     if getattr(args, "budget_only", False):
-        # CoT format test (plan A): fill the budget-step cache only (Stockfish d_work/d_ref per candidate), no model.
-        # Same code path as generation (prepare_position_slots), so cache keys match the later GPU run exactly.
+        # Only fill --sf_eval_cache_dir: evaluate each candidate with Stockfish at --stockfish_depth_work and
+        # --stockfish_depth_ref (the values that split the rollout budget), without loading a model.
+        # Same code path as generation (prepare_position_slots), so a later generation run finds the same cache keys.
         if _SF_EVAL_CACHE is None or args.candidate_selection != "policy" or "fixed_candidates" not in df.columns:
             raise ValueError("--budget_only needs --sf_eval_cache_dir and a CSV with fixed_candidates")
         _eng = chess.engine.SimpleEngine.popen_uci(args.stockfish_path)

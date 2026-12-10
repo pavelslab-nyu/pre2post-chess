@@ -1,14 +1,14 @@
 #!/usr/bin/env python
-"""Single-line sanity check (CoT format test, 2026-12-01): build the "none" and "single" SFT arms.
+"""Build two SFT datasets from existing shards: "none" (empty reasoning) and "single" (one reasoning line).
 
-Both arms reuse the Base shards and only rewrite the field the SFT trains on
+Both datasets ("arms") reuse the source shards and only rewrite the field the SFT trains on
 (cot_by_method.trajectory_sep.cot_format_no_labels), so the SFT config is unchanged:
 
     none   : <T> </T> + answer
     single : <T> <Lichess solution line> </T> + answer   (= cot_by_method.successful_only_cot)
 
-The masked arm is "single" passed through insert_call_env.py --p 1. The answer part after </T> is
-identical in every arm (the Lichess solution with <call_env> before each reply, as in Base).
+A third, masked arm is "single" passed through insert_call_env.py --p 1. The answer part after </T> is
+identical in every arm (the Lichess solution with <call_env> before each reply, as in the source shards).
 """
 import argparse
 import glob

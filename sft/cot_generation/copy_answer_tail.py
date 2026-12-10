@@ -1,14 +1,14 @@
 #!/usr/bin/env python
-"""Give newly generated shards the SAME answer part as the source (Base) dataset (CoT format test).
+"""Give newly generated shards the SAME answer part as the source dataset.
 
-The Base shards' answer tails (text after </T>) were rebuilt from the full Lichess solution
-(solution_tail_patch in their config). A regenerated dataset (e.g. --opponent_policy stockfish) would
-otherwise get a tail capped at max_puzzle_moves. For each new example, find the source example with the
-same (original_pgn, moves_list) and replace everything from </T> on with the source's text.
+Use case: the source shards' answer tails (text after </T>) were rebuilt after generation from the full
+Lichess solution (recorded as solution_tail_patch in the shards' config), while a regenerated dataset
+(e.g. --opponent_policy stockfish) gets a tail capped at max_puzzle_moves. For each new example, find the
+source example with the same (original_pgn, moves_list) and replace everything from </T> on with the source's text.
 Examples without a source match are dropped (counted). Each output shard is named after the source shard
 of its examples, so the trainer's file order (and its eval_holdout = last files) matches the source dataset.
 
-Usage: python copy_answer_tail.py --src_dir BASE_SHARDS --in_dir NEW_SHARDS --out_dir OUT
+Usage: python copy_answer_tail.py --src_dir SOURCE_SHARDS --in_dir NEW_SHARDS --out_dir OUT
 """
 import argparse
 import json

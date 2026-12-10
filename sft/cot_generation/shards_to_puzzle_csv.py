@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Turn existing SFT shards into a puzzle CSV for puzzle_sequence_generator.py (CoT format test, C1).
+"""Turn existing SFT shards into a puzzle CSV for puzzle_sequence_generator.py.
 
 Keeps the same puzzles AND the same candidate first moves as the source dataset, so a new dataset that only
 changes who plays the opponent side (--opponent_policy) differs from the source in that one respect.

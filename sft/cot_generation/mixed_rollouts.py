@@ -1,4 +1,4 @@
-"""Mixed rollouts for the CoT format test (C1): one policy plays the player side, another the opponent side.
+"""Mixed rollouts: one policy plays the player side, another the opponent side.
 
 The default generator asks ONE model to write the whole continuation in one call, so the same policy plays
 both sides. Here the rollout is built move by move instead:
@@ -6,12 +6,13 @@ both sides. Here the rollout is built move by move instead:
     root --candidate (player)--> opp --player--> opp --player--> ...   until the slot's depth, game over,
                                                                        or an unparsable / missing move
 
-- player moves: the sampling model (e.g. the 680M teacher), one batched generate call per ply over all
+- player moves: the sampling model (e.g. the 680M model), one batched generate call per ply over all
   active slots, max_new_tokens = tokens_per_move, first legal move parsed (same parser as the default path);
-- opponent moves: an `Opponent` (Stockfish in a worker pool, or a second HF model, e.g. the pretrained student).
+- opponent moves: an `Opponent` (Stockfish in a worker pool, or a second HF model, e.g. the pretrained 50M model).
 
 The return format equals generate_trajectories_multi_position_batched, so finalize_position_puzzle is unchanged.
-Rule 1 of the design: the opponent settings used here must be the same ones the live responder uses at RL/eval.
+The opponent settings used here must be the same ones the live responder uses at RL/eval
+(rl/verl/workers/chess_responder.py), so the opponent in the SFT data matches the one the model meets there.
 """
 import multiprocessing
 import os

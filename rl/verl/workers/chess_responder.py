@@ -1,6 +1,6 @@
-"""Responder for <call_env> INSIDE the reasoning <T> ... </T> (CoT format test, C3).
+"""Responder for <call_env> INSIDE the reasoning <T> ... </T>.
 
-At RL/eval the student writes reasoning lines such as
+At RL/eval the model writes reasoning lines such as
 
     <T> Ra1c1 <call_env> [reply] Bf4h2 <call_env> [reply] <sep> Ng5xe6 <call_env> [reply] ...
 
@@ -9,8 +9,8 @@ the responder replays the current line (the moves since the last <T>/<sep>, env 
 board and answers with one opponent move in the same LAN format as the SFT data (e.g. "Pb7xc6", "Nf6d5+").
 A <call_env> after </T> is the answer part and keeps the scripted Lichess replies (unchanged behaviour).
 
-Design rule 1: the responder settings here must equal the ones used to write the SFT data
-(cot_generation/mixed_rollouts.py: StockfishOpponent).
+The responder settings here must equal the ones used to write the SFT data
+(cot_generation/mixed_rollouts.py: StockfishOpponent), so the opponent at RL/eval matches the one in the SFT data.
 """
 import random
 import re
@@ -172,21 +172,23 @@ class StockfishResponder:
 
 
 class ModelResponder:
-    """Frozen HF chess LM as the opponent inside <T> (C3 for the Self runs; C6 with the 680M).
+    """Frozen HF chess LM as the opponent inside <T> (e.g. the pretrained 50M or the 680M model).
 
-    Rule 1: this is the SAME code path as the data opponent (sft/cot_generation/mixed_rollouts.py: ModelOpponent ->
-    _model_batch_moves): the state is the whole game as PGN (_board_to_state), tokens_per_move new tokens are
-    sampled at `temperature` (no top-k), and the first legal move is parsed. The board is rebuilt from the eval
-    prompt (the game so far, LAN, e.g. "Pd2d4 Pd7d5 ... Rc8xc4+ <T>") plus the current reasoning line.
+    This is the SAME code path as the opponent that wrote the SFT data (sft/cot_generation/mixed_rollouts.py:
+    ModelOpponent -> _model_batch_moves): the state is the whole game as PGN (_board_to_state), tokens_per_move
+    new tokens are sampled at `temperature` (no top-k), and the first legal move is parsed. The board is rebuilt
+    from the eval prompt (the game so far, LAN, e.g. "Pd2d4 Pd7d5 ... Rc8xc4+ <T>") plus the current reasoning line.
 
-    A masked SFT model cannot play this role itself: it was never trained on the opponent tokens after <call_env>
-    (supplementary eval 2026-11-27: "<T> Qb4xc4 <call_env> Qb4xc4 Nf5xe3 <call_env>", ~7% reach </T>)."""
+    A model whose SFT loss skipped the opponent moves cannot play this role itself: it was never trained on the
+    opponent tokens after <call_env>. In an eval where such a model wrote the reply itself, it produced e.g.
+    "<T> Qb4xc4 <call_env> Qb4xc4 Nf5xe3 <call_env>" (its own move repeated where the reply belongs), and only
+    ~7% of rollouts reached </T>."""
 
     def __init__(self, model_path: str, config_path: str, device: str = "cuda", temperature: float = 1.0,
                  batch_size: int = 128, tokens_per_move: int = 6, precision: str = "fp32"):
-        # precision (11-29, speed): the 680M eval spent ~5 s per batch of 128 in fp32 prefill (the whole game PGN
-        # is re-encoded on every call). "tf32" keeps fp32 weights and runs matmuls on TF32 tensor cores, the same
-        # setting as our SF-full data generation (--model_precision tf32); "bf16" also casts the weights.
+        # precision (speed): with the 680M model as responder, fp32 prefill took ~5 s per batch of 128 (the whole
+        # game PGN is re-encoded on every call). "tf32" keeps fp32 weights and runs matmuls on TF32 tensor cores,
+        # the same setting as the data generator's --model_precision tf32; "bf16" also casts the weights.
         import os
         import sys
         import torch
@@ -258,9 +260,9 @@ class ModelResponder:
 
 
 class LichessResponder:
-    """Single-line sanity check (12-01, eval (a)): answer a <call_env> inside <T> with the Lichess solution
-    reply while the reasoning line still follows the solution; once the line leaves the solution, ask the
-    wrapped StockfishResponder instead (which returns None only for an illegal line / game over).
+    """Answer a <call_env> inside <T> with the Lichess solution reply while the reasoning line still follows
+    the solution; once the line leaves the solution, ask the wrapped StockfishResponder instead (which
+    returns None only for an illegal line / game over).
 
     items: (fen, line_words, solution_uci) with solution_uci = the puzzle's moves after the FEN position,
     alternating player / opponent, starting with the player (extra_info.Moves without its setup move)."""

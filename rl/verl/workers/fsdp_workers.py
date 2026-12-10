@@ -1041,15 +1041,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         max_model_tokens: int = int(
             self.config.rollout.get("response_length", 1024)
         )
-        # C3/C5 (CoT format test): a <call_env> INSIDE <T> is answered by a live responder (not the scripted
+        # A <call_env> INSIDE the reasoning <T> ... </T> is answered by a live responder (not the scripted
         # Lichess queue) and counted separately from the answer-part calls. Off unless think_responder is set.
         _mt_cfg = self.config.rollout.multi_turn
         think_responder_kind = _mt_cfg.get("think_responder", None)
         max_think_calls: int = int(_mt_cfg.get("max_think_calls", 256))
-        # What to do when the responder has no reply inside <T> (illegal student move, game over, unparsable):
-        #   "end" (default, the 11-28 behaviour): the rollout ends -> no </T>, no answer, score 0
-        #   "sep": dead line -> env appends <sep> and the student starts a new line; after max_dead_lines
-        #          dead lines the env appends </T> instead, so the student still writes an answer (doc 8.1, option a)
+        # What to do when the responder has no reply inside <T> (the reasoning line has an illegal or
+        # unparsable move, or the game is over):
+        #   "end" (default): the rollout ends -> no </T>, no answer, score 0
+        #   "sep": the line is dead -> env appends <sep> and the model starts a new line; after max_dead_lines
+        #          dead lines the env appends </T> instead, so the model still writes an answer
         think_no_reply: str = str(_mt_cfg.get("think_no_reply", "end"))
         max_dead_lines: int = int(_mt_cfg.get("max_dead_lines", 3))
         if think_no_reply not in ("end", "sep"):
@@ -1057,10 +1058,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         think_responder = None
         if think_responder_kind == "self":
             # the model writes the opponent move itself after <call_env> inside <T> (no env reply; the call
-            # only resumes generation). Supplementary eval for masked-opponent models: student-itself opponent.
+            # only resumes generation). Diagnostic eval only: a model whose SFT loss skipped these opponent
+            # moves was never trained to write them (see ModelResponder in chess_responder.py).
             think_responder = "self"
         elif think_responder_kind == "model":
-            # frozen HF chess LM opponent (Self runs: pretrained 50M; C6: the 680M), same code as the data opponent
+            # frozen HF chess LM as the opponent (e.g. the pretrained 50M or the 680M model), same code as the
+            # opponent that wrote the SFT data
             if getattr(self, "_think_responder", None) is None:
                 from verl.workers.chess_responder import ModelResponder
                 self._think_responder = ModelResponder(

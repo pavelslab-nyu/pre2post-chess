@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """Insert <call_env> after the player moves inside the reasoning <T> ... </T>.
 
-Used for the CoT format test (masked-opponent runs). Each reasoning line
-(between <sep>) alternates player / opponent moves, starting with the player:
+Builds SFT data where the opponent moves in the reasoning are not trained on.
+Each reasoning line (between <sep>) alternates player / opponent moves,
+starting with the player:
 
     <T> P1 O1 P2 <sep> P1' O1' </T> answer
 
@@ -12,7 +13,7 @@ that is followed by an opponent move, so the SFT loss skips that opponent move
 
     <T> P1 <call_env> O1 P2 <sep> P1' <call_env> O1' </T> answer
 
-p = 1.0 masks every line (the fully masked runs); 0 < p < 1 gives the mixed run.
+p = 1.0 masks every line; 0 < p < 1 masks a random subset of the lines.
 The answer part after </T> is left unchanged. The output keeps the shard layout
 and field names, so run_sft.sh only needs TRAIN_DATA_DIR pointed at it.
 
